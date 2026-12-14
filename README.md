@@ -1,3 +1,6 @@
+# Project is Finished
+My work on this project has stalled, and in that time, better alternatives have emerged, such as Horukomesu's AutoModeler, which may be more effective, stable, and feature complete than this experiment. As such, and since I am planning no future work on this project, it has been archived.
+
 # Pointgram
 ![image](https://github.com/user-attachments/assets/ed69d35c-7b11-4687-ab25-f1e821603566)
 
