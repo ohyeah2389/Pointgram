@@ -1,57 +1,15 @@
 import os
 import numpy as np
-from typing import Dict, List, Tuple, Optional, Any
-import sys
+from typing import Dict, List, Tuple, Any
 
 try:
-    from pygltflib import (
-        GLTF2,
-        Scene,
-        Node,
-        PERSPECTIVE,
-        Asset,
-        Camera,
-    )
+    from pygltflib import GLTF2, Scene, Node, PERSPECTIVE, Asset, Camera
 
     PYGLTFLIB_AVAILABLE = True
 except ImportError:
-    GLTF2 = None  # Define GLTF2 as None for if import fails
-    PYGLTFLIB_AVAILABLE = False
-
-    class GLTF2:
-        pass
-
-    class Scene:
-        pass
-
-    class Node:
-        pass
-
-    class Mesh:
-        pass
-
-    class Primitive:
-        pass
-
-    class Attributes:
-        pass
-
-    class Accessor:
-        pass
-
-    class BufferView:
-        pass
-
-    class Buffer:
-        pass
-
-    class Asset:
-        pass
-
-    class Camera:
-        pass
-
+    GLTF2 = Scene = Node = Asset = Camera = None
     PERSPECTIVE = "PERSPECTIVE"
+    PYGLTFLIB_AVAILABLE = False
 
 
 # Coordinate system transformation (OpenCV world -> glTF world)
@@ -74,6 +32,7 @@ def export_scene_to_gltf(
     image_dimensions: Dict[int, Tuple[int, int]],
     point_set_names: Dict[int, str],
     generator_name: str = "Pointgram",
+    scene_units: str = "arbitrary",
 ) -> Tuple[bool, str]:
     """
     Constructs and writes calibration results (from PyCOLMAP) to a GLTF file.
@@ -95,29 +54,6 @@ def export_scene_to_gltf(
             False,
             "pygltflib library is required but not found. Install with 'pip install pygltflib'.",
         )
-
-    if not results or not isinstance(results, dict):
-        return False, "Invalid or empty 'results' dictionary provided."
-
-    required_keys = [
-        "poses",
-        "points_3d",
-        "point_ids",
-        "registered_indices",
-        "intrinsics",
-    ]
-    missing_keys = [key for key in required_keys if key not in results]
-    if missing_keys:
-        return (
-            False,
-            f"Results dictionary is missing required keys: {', '.join(missing_keys)}",
-        )
-
-    if not isinstance(results.get("intrinsics"), dict):
-        return False, "Results 'intrinsics' dictionary is missing or invalid."
-
-    if not isinstance(point_set_names, dict):
-        return False, "Invalid 'point_set_names' dictionary provided."
 
     try:
         poses = results["poses"]
@@ -141,6 +77,9 @@ def export_scene_to_gltf(
 
         gltf = GLTF2()
         gltf.asset = Asset(version="2.0", generator=generator_name)
+        # Asset extras are rewritten by pygltflib on save, so scene metadata goes
+        # on the document instead.
+        gltf.extras = {"pointgram": {"units": scene_units}}
         gltf.scene = 0
         scene = Scene(nodes=[])
         gltf.scenes.append(scene)
@@ -153,9 +92,6 @@ def export_scene_to_gltf(
 
         # Convert keys to int just in case they were loaded as strings from JSON
         registered_indices_int = [int(k) for k in registered_indices]
-
-        if not isinstance(intrinsics_source, dict):
-            return False, "'intrinsics' data is missing or not a dictionary."
 
         # Create Camera Definitions
         for img_idx in registered_indices_int:
@@ -223,6 +159,17 @@ def export_scene_to_gltf(
                 "yfov": yfov,
                 "znear": znear_float,
                 "zfar": zfar_float,
+            }
+            # glTF perspective cameras cannot express lens distortion, so the solved
+            # model is carried alongside for tools that can use it.
+            camera.extras = {
+                "pointgram": {
+                    "model": intrinsic_data.get("model"),
+                    "params": intrinsic_data.get("params"),
+                    "paramsInfo": "COLMAP camera model parameters, pixels",
+                    "width": img_w,
+                    "height": img_h,
+                }
             }
             gltf.cameras.append(camera)
 
@@ -359,15 +306,9 @@ def export_scene_to_gltf(
                 exported_point_names.append(node_name)
 
         # Summary and Save
-        point_summary = (
-            f"{num_exported_points} points exported"
-            if num_exported_points == 0
-            else f"{num_exported_points} points exported"
-        )
-
         export_summary = (
-            f"Exported {len(gltf.cameras)} camera definitions, {num_exported_cameras} camera nodes"
-            f"{point_summary}"
+            f"Exported {num_exported_cameras} camera node(s) and "
+            f"{num_exported_points} point(s), units: {scene_units}"
         )
 
         print(export_summary)

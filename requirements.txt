@@ -1,0 +1,5 @@
+# Runtime dependencies. PyInstaller is installed separately by build.ps1.
+PySide6==6.11.1
+pycolmap==4.1.1
+pygltflib==1.16.5
+numpy>=2.0

@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QListWidget,
     QGraphicsScene,
+    QTabWidget,
     QToolBar,
     QGraphicsPixmapItem,
 )
@@ -15,6 +16,7 @@ from PySide6.QtGui import QAction, QKeySequence, QIcon, QActionGroup
 from PySide6.QtCore import Qt, QSize
 
 from graphics_widgets import ZoomableView
+from panels import CamerasTab, ConstraintsTab, ReportTab
 
 
 def resource_path(relative_path):
@@ -41,6 +43,8 @@ class UiPanelMixin:
             self.on_image_selection_changed
         )
         self.image_list_widget.setIconSize(self.thumbnail_size)
+        # Multi-select so images can be assigned to a camera group in bulk.
+        self.image_list_widget.setSelectionMode(QListWidget.ExtendedSelection)
         main_splitter.addWidget(self.image_list_widget)
 
         self.scene = QGraphicsScene()
@@ -57,8 +61,17 @@ class UiPanelMixin:
         self.point_set_list_widget.itemDoubleClicked.connect(
             self.on_point_set_double_clicked
         )
-        main_splitter.addWidget(self.point_set_list_widget)
-        main_splitter.setSizes([250, 950, 200])
+
+        self.right_tabs = QTabWidget()
+        self.right_tabs.addTab(self.point_set_list_widget, "Points")
+        self.cameras_tab = CamerasTab(self)
+        self.right_tabs.addTab(self.cameras_tab, "Cameras")
+        self.constraints_tab = ConstraintsTab(self)
+        self.right_tabs.addTab(self.constraints_tab, "Constraints")
+        self.report_tab = ReportTab(self)
+        self.right_tabs.addTab(self.report_tab, "Report")
+        main_splitter.addWidget(self.right_tabs)
+        main_splitter.setSizes([250, 800, 350])
 
         toolbar = QToolBar("Main Toolbar")
         toolbar.setIconSize(QSize(24, 24))
@@ -68,6 +81,7 @@ class UiPanelMixin:
         self.statusBar()
         self.pixmap_item: Optional[QGraphicsPixmapItem] = None
         self._update_window_title()
+        self.refresh_panels()
 
     def _setup_toolbar(self, toolbar: QToolBar):
         """Adds actions to the toolbar.

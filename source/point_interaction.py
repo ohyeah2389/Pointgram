@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from graphics_widgets import CrosshairMarker
+from solver import image_reliability
 
 # Reprojection error visualization options
 ERROR_ARROW_SCALE = 5.0
@@ -84,13 +85,21 @@ class PointInteractionMixin:
 
                 start_index = len(self.image_paths)
                 self.image_paths.extend(new_paths)
+                # Each new image starts in its own camera group; grouping is manual.
+                for offset, path in enumerate(new_paths):
+                    name = os.path.splitext(os.path.basename(path))[0]
+                    self.project.add_camera_group(name, [start_index + offset])
 
                 for path in new_paths:
                     self.load_thumbnail(path)
 
                 self.update_image_list()
+                self.refresh_panels()
 
-                if self.current_image_index == -1 or new_paths:
+                # Selecting the row displays it, unless it is already current.
+                if self.image_list_widget.currentRow() == start_index:
+                    self.display_image(start_index)
+                else:
                     self.image_list_widget.setCurrentRow(start_index)
 
     def load_thumbnail(self, image_path):
@@ -110,7 +119,13 @@ class PointInteractionMixin:
         self.thumbnails[image_path] = scaled_pixmap
 
     def update_image_list(self):
-        """Refreshes the image list widget with thumbnails and status indicators."""
+        """Refreshes the image list widget with thumbnails and status indicators.
+
+        Signals stay blocked throughout: clearing the widget momentarily makes a
+        neighbouring row current, which would otherwise load an image the caller
+        never asked for. Callers that want a different image select it afterwards.
+        """
+        self.image_list_widget.blockSignals(True)
         selected_row = self.image_list_widget.currentRow()
         self.image_list_widget.clear()
 
@@ -127,28 +142,49 @@ class PointInteractionMixin:
                 self.point_data[self.active_point_set_index].keys()
             )
 
+        reliability = image_reliability(self.reprojection_errors)
+
         for i, path in enumerate(self.image_paths):
             filename = os.path.basename(path)
             has_point_in_active_set = i in active_set_indices
             is_calibrated = i in calibrated_indices
             has_any_point = any(i in obs for obs in self.point_data.values())
+            stats = reliability.get(i)
 
             line1 = f"{i}: {filename}"
-
             active_symbol = "⚪" if has_point_in_active_set else "⚫"
-            if is_calibrated:
-                calib_symbol = "✅"
+            if stats:
+                worst_id, worst_mag = stats.worst[0]
+                line2 = f"{active_symbol} {stats.mean:.1f}px"
+                if worst_mag >= 1.0:
+                    line2 += f"  {worst_id}:{worst_mag:.1f}px"
+                    item_color = interpolate_color(worst_mag, ERROR_COLOR_STOPS)
+                else:
+                    item_color = None
+            elif is_calibrated:
+                line2 = f"{active_symbol} ✅"
+                item_color = None
             elif has_any_point:
-                calib_symbol = "❔"
+                line2 = f"{active_symbol} ❔"
+                item_color = None
             else:
-                calib_symbol = "➖"
+                line2 = f"{active_symbol} ➖"
+                item_color = None
 
-            line2 = f"{active_symbol} {calib_symbol}"
-            item_text = f"{line1}\n{line2}"
-
-            item = QListWidgetItem(item_text)
+            item = QListWidgetItem(f"{line1}\n{line2}")
             item.setData(Qt.UserRole, i)
-            item.setToolTip(path)
+            if item_color is not None:
+                item.setForeground(item_color)
+            tips = [path]
+            if stats:
+                tips.append(
+                    f"Mean {stats.mean:.1f} px over {stats.count} points "
+                    f"(max {stats.max:.1f} px). Worst picks:"
+                )
+                tips.extend(
+                    f"  {set_id}: {magnitude:.1f} px" for set_id, magnitude in stats.worst
+                )
+            item.setToolTip("\n".join(tips))
 
             thumbnail = self.thumbnails.get(path)
             if thumbnail:
@@ -160,6 +196,8 @@ class PointInteractionMixin:
             self.image_list_widget.setCurrentRow(selected_row)
         elif self.image_paths:
             self.image_list_widget.setCurrentRow(0)
+
+        self.image_list_widget.blockSignals(False)
 
     @Slot(QListWidgetItem, QListWidgetItem)
     def on_image_selection_changed(
@@ -269,6 +307,15 @@ class PointInteractionMixin:
 
         self.update_point_set_list()
         self.update_image_list()
+        self.refresh_panels()
+
+    def _locate_marker(self, marker: CrosshairMarker) -> Tuple[int, int]:
+        """Returns the (set_id, img_idx) owning a marker, or (-1, -1) if untracked."""
+        set_index = marker.data(Qt.UserRole)
+        for img_idx, item in self.markers.get(set_index, {}).items():
+            if item is marker:
+                return set_index, img_idx
+        return -1, -1
 
     @Slot(QGraphicsItem, QPointF)
     def finalize_marker_move(self, marker_item: QGraphicsItem, final_pos: QPointF):
@@ -276,30 +323,20 @@ class PointInteractionMixin:
         if not isinstance(marker_item, CrosshairMarker):
             return
 
-        set_index = marker_item.data(Qt.UserRole)
-        target_img_idx = -1
-
-        if set_index in self.point_data:
-            for img_idx, (coords, mk) in self.point_data[set_index].items():
-                if mk == marker_item:
-                    target_img_idx = img_idx
-                    break
-
-        if target_img_idx != -1:
-            self.point_data[set_index][target_img_idx] = (final_pos, marker_item)
-            self.statusBar().showMessage(f"Moved point in Set {set_index}", 1500)
-        else:
+        set_index, img_idx = self._locate_marker(marker_item)
+        if img_idx == -1:
             print("Error: Could not find moved marker in data structure.")
+            return
+
+        self.point_data[set_index][img_idx] = (final_pos.x(), final_pos.y())
+        self.statusBar().showMessage(f"Moved point in Set {set_index}", 1500)
 
     def create_new_point_set(self, image_index: int, point_coords: QPointF):
         """Creates a new point set containing the first point."""
-        new_set_id = self._next_point_set_id
-        self._next_point_set_id += 1
-        marker = self.create_marker_item(point_coords, new_set_id)
-        self.point_data[new_set_id] = {image_index: (point_coords, marker)}
+        new_set_id = self.project.next_point_set_id()
+        self.point_data[new_set_id] = {}
+        self.add_point_to_set(new_set_id, image_index, point_coords)
         self.active_point_set_index = new_set_id
-        self.scene.addItem(marker)
-        self.style_marker(marker, new_set_id)
         self.statusBar().showMessage(f"Created Point Set {new_set_id}", 2000)
 
     def add_point_to_set(self, set_index: int, image_index: int, point_coords: QPointF):
@@ -314,22 +351,15 @@ class PointInteractionMixin:
             return
 
         marker = self.create_marker_item(point_coords, set_index)
-        self.point_data[set_index][image_index] = (point_coords, marker)
+        self.point_data[set_index][image_index] = (point_coords.x(), point_coords.y())
+        self.markers.setdefault(set_index, {})[image_index] = marker
         self.scene.addItem(marker)
         self.style_marker(marker, set_index)
         self.statusBar().showMessage(f"Added point to Set {set_index}", 2000)
 
     def delete_point_observation(self, marker: CrosshairMarker):
         """Deletes a single point observation (marker), potentially the whole set if empty."""
-        set_index = marker.data(Qt.UserRole)
-        target_img_idx = -1
-
-        if set_index in self.point_data:
-            for img_idx, (coords, mk) in self.point_data[set_index].items():
-                if mk == marker:
-                    target_img_idx = img_idx
-                    break
-
+        set_index, target_img_idx = self._locate_marker(marker)
         if target_img_idx == -1:
             print("Error: Could not find marker in data structure for deletion.")
             return
@@ -344,6 +374,7 @@ class PointInteractionMixin:
 
         if reply == QMessageBox.StandardButton.Yes:
             del self.point_data[set_index][target_img_idx]
+            del self.markers[set_index][target_img_idx]
             if marker.scene() == self.scene:
                 self.scene.removeItem(marker)
 
@@ -353,6 +384,7 @@ class PointInteractionMixin:
 
             if not self.point_data[set_index]:
                 del self.point_data[set_index]
+                del self.markers[set_index]
                 self.statusBar().showMessage(
                     f"Deleted empty Point Set {set_index}", 2000
                 )
@@ -361,6 +393,7 @@ class PointInteractionMixin:
 
             self.update_point_set_list()
             self.update_image_list()
+            self.refresh_panels()
             if self.current_image_index == target_img_idx:
                 self.redraw_markers_and_errors_for_current_image()
 
@@ -487,6 +520,7 @@ class PointInteractionMixin:
                     return
 
             self.update_point_set_list()
+            self.refresh_panels()
             self.redraw_markers_and_errors_for_current_image()
 
     @Slot(QListWidgetItem, QListWidgetItem)
@@ -550,11 +584,10 @@ class PointInteractionMixin:
             else:
                 print("Warning: Marker found without set_index data.")
 
-    def get_markers_for_image(self, image_index: int) -> list[CrosshairMarker]:
+    def get_markers_for_image(self, image_index: int) -> List[CrosshairMarker]:
         """Retrieves all marker items associated with a specific image index."""
-        markers = []
-        for set_idx, observations in self.point_data.items():
-            if image_index in observations:
-                coords, marker = observations[image_index]
-                markers.append(marker)
-        return markers
+        return [
+            markers[image_index]
+            for markers in self.markers.values()
+            if image_index in markers
+        ]

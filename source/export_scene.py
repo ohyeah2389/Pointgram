@@ -67,6 +67,8 @@ class ExportSceneMixin:
         self.statusBar().showMessage(f"Exporting scene to {filename}...")
         QApplication.processEvents()
 
+        # Measurements put the scene in metres; without them scale stays arbitrary.
+        scene_units = "m" if self.project.measurements else "arbitrary"
         success, message = export_scene_to_gltf(
             filename=filename,
             results=results_to_export,
@@ -74,6 +76,7 @@ class ExportSceneMixin:
             image_dimensions=self.image_dimensions,
             point_set_names=self.point_set_names,
             generator_name=generator_name,
+            scene_units=scene_units,
         )
 
         if success:
